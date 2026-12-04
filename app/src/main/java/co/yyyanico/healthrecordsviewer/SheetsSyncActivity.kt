@@ -9,38 +9,29 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.DateRangePicker
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.rememberDateRangePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.edit
 import androidx.health.connect.client.HealthConnectClient
 import androidx.lifecycle.lifecycleScope
@@ -52,11 +43,8 @@ import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.time.Instant
-import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.ZoneOffset
 
-class SheetsExportActivity : ComponentActivity() {
+class SheetsSyncActivity : ComponentActivity() {
     private val preferences by lazy { getSharedPreferences("sheets_export", MODE_PRIVATE) }
     private val authorization by lazy { Identity.getAuthorizationClient(this) }
     private var selectFile = false
@@ -67,15 +55,8 @@ class SheetsExportActivity : ComponentActivity() {
     private var settingsFile by mutableStateOf<ExportFile?>(null)
     private var settingsTab by mutableStateOf<ExportTab?>(null)
     private var api: SheetsExport? = null
-    private var preview by mutableStateOf<ExportPreview?>(null)
+    private var preview by mutableStateOf<SyncPreview?>(null)
     private var message by mutableStateOf<String?>(null)
-
-    private val selectedDate by lazy {
-        intent.getStringExtra(RECORD_DATE)?.let(LocalDate::parse) ?: currentRecordDate()
-    }
-    private var useRange by mutableStateOf(false)
-    private var start by mutableStateOf(LocalDate.now())
-    private var end by mutableStateOf(LocalDate.now())
 
     private val authorizationLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
@@ -85,7 +66,7 @@ class SheetsExportActivity : ComponentActivity() {
             busy = false
             message = getString(R.string.export_auth_cancelled)
         } else {
-            runExportTask {
+            runSyncTask {
                 acceptAuthorization(authorization.getAuthorizationResultFromIntent(result.data))
             }
         }
@@ -107,13 +88,10 @@ class SheetsExportActivity : ComponentActivity() {
                 preferences.getString("tab_title", null)
             )
         }
-        useRange = savedInstanceState?.getBoolean("use_range") ?: false
-        start = savedInstanceState?.getString("start")?.let(LocalDate::parse) ?: selectedDate
-        end = savedInstanceState?.getString("end")?.let(LocalDate::parse) ?: selectedDate
         setContent {
             HealthRecordsViewerTheme {
                 BackHandler(enabled = showSettings) { if (!busy) closeSettings() }
-                if (showSettings) DestinationSettingsScreen() else ExportScreen()
+                if (showSettings) DestinationSettingsScreen() else SyncScreen()
             }
         }
     }
@@ -122,9 +100,6 @@ class SheetsExportActivity : ComponentActivity() {
         outState.putBoolean("select_file", selectFile)
         outState.putBoolean("awaiting_authorization", awaitingAuthorization)
         outState.putBoolean("show_settings", showSettings)
-        outState.putBoolean("use_range", useRange)
-        outState.putString("start", start.toString())
-        outState.putString("end", end.toString())
         super.onSaveInstanceState(outState)
     }
 
@@ -149,7 +124,7 @@ class SheetsExportActivity : ComponentActivity() {
                 if (isFinishing || isDestroyed) return@addOnSuccessListener
                 val pending = result.pendingIntent
                 if (pending == null) {
-                    runExportTask { acceptAuthorization(result) }
+                    runSyncTask { acceptAuthorization(result) }
                 } else {
                     try {
                         awaitingAuthorization = true
@@ -198,7 +173,7 @@ class SheetsExportActivity : ComponentActivity() {
 
     private fun createTab(destination: ExportFile, title: String) {
         val sheets = api ?: return
-        runExportTask {
+        runSyncTask {
             val created = try {
                 sheets.createTab(destination, title)
             } catch (e: SheetsApiException) {
@@ -207,7 +182,7 @@ class SheetsExportActivity : ComponentActivity() {
                 settingsFile = refreshed
                 settingsTab = refreshed.tabs.firstOrNull { it.isGrid && it.id == settingsTab?.id }
                 message = getString(R.string.export_create_tab_failed)
-                return@runExportTask
+                return@runSyncTask
             }
             settingsFile = destination.copy(tabs = destination.tabs + created)
             settingsTab = created
@@ -229,7 +204,7 @@ class SheetsExportActivity : ComponentActivity() {
         val destination = settingsFile ?: return
         val target = settingsTab ?: return
         val sheets = api ?: return
-        runExportTask {
+        runSyncTask {
             sheets.validateTab(destination.id, target)
             saveDestination(destination, target)
             closeSettings()
@@ -245,42 +220,36 @@ class SheetsExportActivity : ComponentActivity() {
     }
 
     private suspend fun prepare(sheets: SheetsExport, destination: ExportFile, target: ExportTab) {
-        val first = if (useRange) start else selectedDate
-        val last = if (useRange) end else selectedDate
-        val now = LocalDateTime.now()
-        if (first.isAfter(last) || last.isAfter(currentRecordDate(now))) {
-            message = getString(R.string.export_invalid_dates)
-            return
-        }
-        val lastCompleteStepsDay = now.toLocalDate().minusDays(1)
-        val rows = try {
+        val records = sheets.readRecords(destination.id, target)
+        val pending = try {
             val reader = HealthRecordReader(HealthConnectClient.getOrCreate(this))
-            val steps = reader.readDailySteps(first, minOf(last, lastCompleteStepsDay))
-            val weights = reader.readWeights(first, last)
-            exportRows(steps, weights)
+            reader.readSyncRows(records, Instant.now())
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             message = getString(R.string.export_health_read_failed)
             return
         }
-        val pending = sheets.pendingRows(destination.id, target, rows)
         if (savedDestination?.let { it.fileTitle != destination.title || it.tabTitle != target.title } == true) {
             saveDestination(destination, target)
         }
-        preview = ExportPreview(destination, target, first, last, pending, rows.size - pending.size)
+        preview = SyncPreview(destination, target, pending)
     }
 
-    private fun send(export: ExportPreview) {
+    private fun send(sync: SyncPreview) {
         val sheets = api ?: return
         preview = null
-        runExportTask {
-            val added = sheets.append(export.file.id, export.tab, export.rows)
-            message = resources.getQuantityString(R.plurals.export_success, added, added)
+        runSyncTask {
+            val added = sheets.append(sync.file.id, sync.tab, sync.rows)
+            message = if (added == 0) {
+                getString(R.string.export_nothing_to_add)
+            } else {
+                resources.getQuantityString(R.plurals.export_success, added, added)
+            }
         }
     }
 
-    private fun runExportTask(block: suspend () -> Unit) {
+    private fun runSyncTask(block: suspend () -> Unit) {
         busy = true
         message = null
         lifecycleScope.launch {
@@ -314,27 +283,12 @@ class SheetsExportActivity : ComponentActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun ExportScreen() {
-        var showRangePicker by rememberSaveable { mutableStateOf(false) }
+    private fun SyncScreen() {
         Scaffold(topBar = { TopAppBar(title = { Text(stringResource(R.string.export_title)) }) }) { padding ->
             Column(
                 Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(!useRange, { useRange = false }, { Text(stringResource(R.string.export_selected_day)) },
-                        enabled = !busy)
-                    FilterChip(useRange, { useRange = true }, { Text(stringResource(R.string.export_date_range)) },
-                        enabled = !busy)
-                }
-                if (useRange) {
-                    OutlinedButton(onClick = { showRangePicker = true }, enabled = !busy) {
-                        Text(stringResource(R.string.export_pick_range))
-                    }
-                    Text("$start – $end")
-                } else {
-                    Text(selectedDate.toString())
-                }
                 Text(stringResource(R.string.export_steps_note))
 
                 val saved = savedDestination
@@ -356,9 +310,6 @@ class SheetsExportActivity : ComponentActivity() {
                 }
                 message?.let { Text(it) }
             }
-        }
-        if (showRangePicker) {
-            ExportDateRangePicker(onDismiss = { showRangePicker = false })
         }
         preview?.let { ReviewDialog(it) }
     }
@@ -404,53 +355,6 @@ class SheetsExportActivity : ComponentActivity() {
                 }
                 if (busy) Text(stringResource(R.string.please_wait))
                 message?.let { Text(it) }
-            }
-        }
-    }
-
-    @OptIn(ExperimentalMaterial3Api::class)
-    @Composable
-    private fun ExportDateRangePicker(onDismiss: () -> Unit) {
-        // Material 3 uses UTC midnight to represent a calendar date.
-        val latestDate = currentRecordDate()
-        val latestMillis = latestDate.atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli()
-        val selectableDates = remember(latestMillis) {
-            object : SelectableDates {
-                override fun isSelectableDate(utcTimeMillis: Long): Boolean = utcTimeMillis <= latestMillis
-                override fun isSelectableYear(year: Int): Boolean = year <= latestDate.year
-            }
-        }
-        val state = rememberDateRangePickerState(
-            initialSelectedStartDateMillis = start.atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli(),
-            initialSelectedEndDateMillis = end.atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli(),
-            selectableDates = selectableDates
-        )
-        val first = state.selectedStartDateMillis
-        val last = state.selectedEndDateMillis
-        Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-            Scaffold(
-                modifier = Modifier.fillMaxSize(),
-                topBar = {
-                    TopAppBar(
-                        title = { Text(stringResource(R.string.export_date_range)) },
-                        navigationIcon = {
-                            TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) }
-                        },
-                        actions = {
-                            TextButton(
-                                enabled = first != null && last != null && last <= latestMillis,
-                                onClick = {
-                                    if (first == null || last == null) return@TextButton
-                                    start = Instant.ofEpochMilli(first).atOffset(ZoneOffset.UTC).toLocalDate()
-                                    end = Instant.ofEpochMilli(last).atOffset(ZoneOffset.UTC).toLocalDate()
-                                    onDismiss()
-                                }
-                            ) { Text(stringResource(R.string.export_apply_range)) }
-                        }
-                    )
-                }
-            ) { padding ->
-                DateRangePicker(state = state, modifier = Modifier.fillMaxSize().padding(padding), title = null)
             }
         }
     }
@@ -526,19 +430,18 @@ class SheetsExportActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun ReviewDialog(export: ExportPreview) {
-        val steps = export.rows.count { it.steps != null }
-        val weights = export.rows.size - steps
+    private fun ReviewDialog(sync: SyncPreview) {
+        val steps = sync.rows.count { it.steps != null }
+        val weights = sync.rows.size - steps
         AlertDialog(
             onDismissRequest = { preview = null },
             title = { Text(stringResource(R.string.export_review)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(export.file.title)
-                    Text(stringResource(R.string.export_selected_tab, export.tab.title))
-                    Text(if (export.start == export.end) export.start.toString() else "${export.start} – ${export.end}")
-                    Text(stringResource(R.string.export_review_counts, steps, weights, export.skipped))
-                    if (export.rows.isEmpty()) {
+                    Text(sync.file.title)
+                    Text(stringResource(R.string.export_selected_tab, sync.tab.title))
+                    Text(stringResource(R.string.export_review_counts, steps, weights))
+                    if (sync.rows.isEmpty()) {
                         Text(stringResource(R.string.export_nothing_to_add))
                     } else {
                         Text(stringResource(R.string.export_consent))
@@ -546,8 +449,8 @@ class SheetsExportActivity : ComponentActivity() {
                 }
             },
             confirmButton = {
-                if (export.rows.isNotEmpty()) {
-                    Button(onClick = { send(export) }) { Text(stringResource(R.string.export_send)) }
+                if (sync.rows.isNotEmpty()) {
+                    Button(onClick = { send(sync) }) { Text(stringResource(R.string.export_send)) }
                 }
             },
             dismissButton = {
@@ -563,16 +466,9 @@ class SheetsExportActivity : ComponentActivity() {
         val tabTitle: String?
     )
 
-    private data class ExportPreview(
+    private data class SyncPreview(
         val file: ExportFile,
         val tab: ExportTab,
-        val start: LocalDate,
-        val end: LocalDate,
-        val rows: List<ExportRow>,
-        val skipped: Int
+        val rows: List<ExportRow>
     )
-
-    companion object {
-        const val RECORD_DATE = "record_date"
-    }
 }

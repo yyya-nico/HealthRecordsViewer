@@ -7,11 +7,13 @@ import androidx.health.connect.client.request.AggregateGroupByPeriodRequest
 import androidx.health.connect.client.request.AggregateRequest
 import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.OffsetDateTime
 import java.time.Period
 import java.time.ZoneId
+import java.time.ZoneOffset
 
 internal data class WeightMeasurement(
     val id: String,
@@ -25,11 +27,35 @@ internal class HealthRecordReader(
     private val client: HealthConnectClient,
     private val zone: ZoneId = ZoneId.systemDefault()
 ) {
-    suspend fun readWeights(start: LocalDate, end: LocalDate): List<WeightMeasurement> {
-        val range = TimeRangeFilter.between(
-            start.atTime(WEIGHT_DAY_START, 0).atZone(zone).toInstant(),
-            end.plusDays(1).atTime(WEIGHT_DAY_START, 0).atZone(zone).toInstant()
+    suspend fun readWeights(start: LocalDate, end: LocalDate): List<WeightMeasurement> =
+        readWeights(
+            TimeRangeFilter.between(
+                start.atTime(WEIGHT_DAY_START, 0).atZone(zone).toInstant(),
+                end.plusDays(1).atTime(WEIGHT_DAY_START, 0).atZone(zone).toInstant()
+            )
         )
+
+    suspend fun readSyncRows(records: SheetRecords, now: Instant): List<ExportRow> {
+        val today = now.atZone(zone).toLocalDate()
+        val yesterday = today.minusDays(1)
+        val latestSteps = records.latestSteps
+        val stepsStart = when {
+            latestSteps == null -> firstStepsDay(today)
+            latestSteps < yesterday -> latestSteps.plusDays(1)
+            else -> null
+        }
+        val steps = if (stepsStart == null) emptyList() else readDailySteps(stepsStart, yesterday)
+
+        val latestWeight = records.latestWeight
+        val weights = when {
+            latestWeight == null -> readWeights(TimeRangeFilter.before(now))
+            latestWeight < now -> readWeights(TimeRangeFilter.between(latestWeight, now))
+            else -> emptyList()
+        }
+        return records.pendingRows(exportRows(steps, weights), today)
+    }
+
+    private suspend fun readWeights(range: TimeRangeFilter): List<WeightMeasurement> {
         val measurements = mutableListOf<WeightMeasurement>()
         var pageToken: String? = null
         do {
@@ -55,7 +81,18 @@ internal class HealthRecordReader(
         )
     )[StepsRecord.COUNT_TOTAL]
 
-    suspend fun readDailySteps(start: LocalDate, end: LocalDate): List<Pair<LocalDate, Long>> {
+    private suspend fun firstStepsDay(today: LocalDate): LocalDate? {
+        // Find a lower bound for the grouped query. Use the earliest possible local
+        // date because later records can have different zone offsets.
+        val first = client.readRecords(ReadRecordsRequest(
+            StepsRecord::class,
+            TimeRangeFilter.before(today.atStartOfDay().toInstant(ZoneOffset.MIN)),
+            pageSize = 1
+        )).records.firstOrNull()
+        return first?.startTime?.atOffset(ZoneOffset.MIN)?.toLocalDate()
+    }
+
+    private suspend fun readDailySteps(start: LocalDate, end: LocalDate): List<Pair<LocalDate, Long>> {
         if (end.isBefore(start)) return emptyList()
         if (start == end) return listOfNotNull(readSteps(start)?.let { start to it })
         return client.aggregateGroupByPeriod(

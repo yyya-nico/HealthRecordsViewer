@@ -27,7 +27,7 @@
             </intent-filter>
         </activity>
 
-        <activity android:name=".SheetsExportActivity" android:exported="false" />
+        <activity android:name=".SheetsSyncActivity" android:exported="false" />
 
         <activity
             android:name=".PrivacyPolicyActivity"

@@ -253,10 +253,8 @@ class MainActivity : ComponentActivity() {
                             } else {
                                 null
                             },
-                            onExport = {
-                                startActivity(Intent(this, SheetsExportActivity::class.java).apply {
-                                    putExtra(SheetsExportActivity.RECORD_DATE, selectedDate.toString())
-                                })
+                            onSync = {
+                                startActivity(Intent(this, SheetsSyncActivity::class.java))
                             },
                             modifier = Modifier.padding(innerPadding)
                         )
@@ -328,7 +326,7 @@ fun HealthRecordsViewer(
     onPreviousDay: () -> Unit,
     onNextDay: () -> Unit,
     modifier: Modifier,
-    onExport: (() -> Unit)? = null,
+    onSync: (() -> Unit)? = null,
     onRequestHistoryAccess: (() -> Unit)? = null
 ) {
     val isToday = selectedDate == currentRecordDate()
@@ -378,8 +376,8 @@ fun HealthRecordsViewer(
                     Text(stringResource(R.string.allow_health_history))
                 }
             }
-            if (onExport != null) {
-                Button(onClick = onExport, modifier = Modifier.padding(top = 8.dp)) {
+            if (onSync != null) {
+                Button(onClick = onSync, modifier = Modifier.padding(top = 8.dp)) {
                     Text(stringResource(R.string.export_title))
                 }
             }

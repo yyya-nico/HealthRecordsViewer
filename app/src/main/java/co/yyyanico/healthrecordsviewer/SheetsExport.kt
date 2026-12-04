@@ -10,7 +10,9 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.time.Instant
 import java.time.LocalDate
+import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
 import kotlin.random.Random
@@ -43,6 +45,45 @@ internal fun exportRows(
         weights.map { ExportRow(it.recordDate, "weight:${it.id}", measurement = it) }
     ).distinctBy { it.key }.sortedBy { it.date }
 
+internal class SheetRecords(entries: Sequence<Pair<String, String>> = emptySequence()) {
+    private val keys = mutableSetOf<String>()
+    val latestSteps: LocalDate?
+    val latestWeight: Instant?
+
+    init {
+        var steps: LocalDate? = null
+        var weight: Instant? = null
+        for ((key, measuredAt) in entries) {
+            keys.add(key)
+            try {
+                when {
+                    key.startsWith("steps:") -> {
+                        val date = LocalDate.parse(key.removePrefix("steps:"))
+                        steps = steps?.let { maxOf(it, date) } ?: date
+                    }
+                    key.startsWith("weight:") -> {
+                        val time = OffsetDateTime.parse(measuredAt).toInstant()
+                        weight = weight?.let { maxOf(it, time) } ?: time
+                    }
+                }
+            } catch (_: DateTimeParseException) {
+                // Keep the key for deduplication even if the row's date was edited.
+            }
+        }
+        latestSteps = steps
+        latestWeight = weight
+    }
+
+    fun pendingRows(rows: List<ExportRow>, today: LocalDate): List<ExportRow> = rows.filter { row ->
+        val measurement = row.measurement
+        row.key !in keys && if (measurement == null) {
+            row.date < today && (latestSteps == null || row.date > latestSteps)
+        } else {
+            latestWeight == null || measurement.measuredAt.toInstant() > latestWeight
+        }
+    }
+}
+
 internal data class ExportTab(val id: Int, val title: String, val isGrid: Boolean = true)
 internal data class ExportFile(val id: String, val title: String, val tabs: List<ExportTab>)
 
@@ -65,11 +106,8 @@ internal class SheetsExport(private val token: String) {
         )
     }
 
-    suspend fun pendingRows(fileId: String, tab: ExportTab, rows: List<ExportRow>): List<ExportRow> =
-        withContext(Dispatchers.IO) {
-            val state = readTab(fileId, tab.id)
-            rows.filterNot { it.key in state.keys }
-        }
+    suspend fun readRecords(fileId: String, tab: ExportTab): SheetRecords =
+        withContext(Dispatchers.IO) { readTab(fileId, tab.id).records }
 
     suspend fun validateTab(fileId: String, tab: ExportTab) {
         withContext(Dispatchers.IO) { readTab(fileId, tab.id) }
@@ -103,10 +141,10 @@ internal class SheetsExport(private val token: String) {
         target: ExportTab,
         rows: List<ExportRow>
     ): Int = withContext(Dispatchers.IO) {
-        // Refresh keys on each write, including retries after an uncertain response.
+        // Refresh dates and keys in case another sync wrote rows after the preview.
         appendMutex.withLock {
             val state = readTab(fileId, target.id)
-            val pending = rows.filterNot { it.key in state.keys }
+            val pending = state.records.pendingRows(rows, LocalDate.now())
             if (pending.isEmpty()) return@withLock 0
 
             val tableId = state.table?.getString("tableId") ?: createTable(fileId, target.id, state)
@@ -255,7 +293,7 @@ internal class SheetsExport(private val token: String) {
             if (readValues(fileId, "checkBlankTab", JSONObject().put("sheetId", tabId)).length() != 0) {
                 throw ExportTabException()
             }
-            return TabState(null, emptySet(), grid, metadata)
+            return TabState(null, SheetRecords(), grid, metadata)
         }
 
         val table = tables.singleOrNull { candidate ->
@@ -266,18 +304,27 @@ internal class SheetsExport(private val token: String) {
         } ?: throw ExportTabException()
         val range = table.getJSONObject("range")
         val firstDataRow = range.optInt("startRowIndex") + 1
-        val endRow = range.getInt("endRowIndex")
+        val hasFooter = table.optJSONObject("rowsProperties")?.has("footerColorStyle") == true
+        val endRow = range.getInt("endRowIndex") - if (hasFooter) 1 else 0
+        val measuredAtColumn = range.optInt("startColumnIndex") + 2
         val keyColumn = range.optInt("startColumnIndex") + header.lastIndex
-        val values = if (endRow > firstDataRow) readValues(fileId, "readRecordKeys", JSONObject()
-            .put("sheetId", tabId)
-            .put("startRowIndex", firstDataRow)
-            .put("endRowIndex", endRow)
-            .put("startColumnIndex", keyColumn)
-            .put("endColumnIndex", keyColumn + 1)) else JSONArray()
-        val keys = (0 until values.length()).mapNotNull { index ->
-            values.optJSONArray(index)?.optString(0)?.takeIf { it.isNotEmpty() }
-        }.toSet()
-        return TabState(table, keys, grid, metadata)
+        val values = if (endRow > firstDataRow) {
+            val dataRange = JSONObject()
+                .put("sheetId", tabId)
+                .put("startRowIndex", firstDataRow)
+                .put("endRowIndex", endRow)
+                .put("startColumnIndex", measuredAtColumn)
+                .put("endColumnIndex", keyColumn + 1)
+            readValues(fileId, "readSyncedRecords", dataRange, renderOption = "UNFORMATTED_VALUE")
+        } else {
+            JSONArray()
+        }
+        val entries = (0 until values.length()).asSequence().mapNotNull { index ->
+            val row = values.getJSONArray(index)
+            val key = row.optString(keyColumn - measuredAtColumn)
+            if (key.isEmpty()) null else key to row.optString(0)
+        }
+        return TabState(table, SheetRecords(entries), grid, metadata)
     }
 
     private fun JSONObject.objects(field: String): List<JSONObject> {
@@ -285,9 +332,11 @@ internal class SheetsExport(private val token: String) {
         return List(entries.length()) { entries.getJSONObject(it) }
     }
 
-    private fun readValues(fileId: String, operation: String, range: JSONObject): JSONArray {
+    private fun readValues(
+        fileId: String, operation: String, range: JSONObject, renderOption: String = "FORMULA"
+    ): JSONArray {
         val response = request(fileId, operation, "/values:batchGetByDataFilter", JSONObject()
-            .put("valueRenderOption", "FORMULA")
+            .put("valueRenderOption", renderOption)
             .put("dataFilters", JSONArray().put(JSONObject().put("gridRange", range))))
         return response.optJSONArray("valueRanges")?.optJSONObject(0)
             ?.optJSONObject("valueRange")?.optJSONArray("values") ?: JSONArray()
@@ -348,7 +397,7 @@ internal class SheetsExport(private val token: String) {
 
     private data class TabState(
         val table: JSONObject?,
-        val keys: Set<String>,
+        val records: SheetRecords,
         val grid: JSONObject,
         val metadata: JSONObject
     )
