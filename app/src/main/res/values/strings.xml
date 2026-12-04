@@ -3,6 +3,7 @@
     <string name="short_app_name">Health Records</string>
     <string name="please_wait">Please wait…</string>
     <string name="open_health_connect">Open Health Connect</string>
+    <string name="allow_health_history">Allow access to older records</string>
     <string name="permission_required_title">Health Connect permission required</string>
     <string name="permission_required_message">Step count and weight permissions are required to display your records. Check this app’s access in Health Connect settings, then return to this screen.</string>
     <string name="check_health_connect_settings">Check Health Connect settings</string>

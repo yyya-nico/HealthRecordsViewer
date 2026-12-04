@@ -34,8 +34,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
@@ -44,8 +46,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.health.connect.client.HealthConnectClient
+import androidx.health.connect.client.HealthConnectFeatures
 import androidx.health.connect.client.PermissionController
 import androidx.health.connect.client.permission.HealthPermission
+import androidx.health.connect.client.permission.HealthPermission.Companion.PERMISSION_READ_HEALTH_DATA_HISTORY
 import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.records.WeightRecord
 import co.yyyanico.healthrecordsviewer.ui.theme.HealthRecordsViewerTheme
@@ -59,6 +63,14 @@ import java.time.format.DateTimeFormatter
 
 class MainActivity : ComponentActivity() {
     private lateinit var requestPermissions: ActivityResultLauncher<Set<String>>
+    private val offerHistoryAccess = mutableStateOf(false)
+    private val requestHistoryAccess = registerForActivityResult(
+        PermissionController.createRequestPermissionResultContract()
+    ) { granted ->
+        if (PERMISSION_READ_HEALTH_DATA_HISTORY in granted) {
+            offerHistoryAccess.value = false
+        }
+    }
     private val permissions =
         setOf(
             HealthPermission.getReadPermission(StepsRecord::class),
@@ -236,6 +248,11 @@ class MainActivity : ComponentActivity() {
                             context = applicationContext,
                             onPreviousDay = { changeDateBy(-1) },
                             onNextDay = { changeDateBy(1) },
+                            onRequestHistoryAccess = if (offerHistoryAccess.value) {
+                                { requestHistoryAccess.launch(setOf(PERMISSION_READ_HEALTH_DATA_HISTORY)) }
+                            } else {
+                                null
+                            },
                             onExport = {
                                 startActivity(Intent(this, SheetsExportActivity::class.java).apply {
                                     putExtra(SheetsExportActivity.RECORD_DATE, selectedDate.toString())
@@ -262,6 +279,10 @@ class MainActivity : ComponentActivity() {
     private suspend fun checkPermissionsAndRun(healthConnectClient: HealthConnectClient) {
         val granted = healthConnectClient.permissionController.getGrantedPermissions()
         if (granted.containsAll(permissions)) {
+            offerHistoryAccess.value = PERMISSION_READ_HEALTH_DATA_HISTORY !in granted &&
+                healthConnectClient.features.getFeatureStatus(
+                    HealthConnectFeatures.FEATURE_READ_HEALTH_DATA_HISTORY
+                ) == HealthConnectFeatures.FEATURE_STATUS_AVAILABLE
             // Permissions already granted; proceed with inserting or reading data
             loadDate(healthConnectClient, selectedDate)
         } else {
@@ -307,7 +328,8 @@ fun HealthRecordsViewer(
     onPreviousDay: () -> Unit,
     onNextDay: () -> Unit,
     modifier: Modifier,
-    onExport: (() -> Unit)? = null
+    onExport: (() -> Unit)? = null,
+    onRequestHistoryAccess: (() -> Unit)? = null
 ) {
     val isToday = selectedDate == currentRecordDate()
     val datePattern = context?.getString(R.string.date_pattern) ?: "MMM d, yyyy"
@@ -349,6 +371,11 @@ fun HealthRecordsViewer(
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(context?.getString(R.string.next_day) ?: "Next")
+                }
+            }
+            if (onRequestHistoryAccess != null) {
+                TextButton(onClick = onRequestHistoryAccess) {
+                    Text(stringResource(R.string.allow_health_history))
                 }
             }
             if (onExport != null) {
