@@ -32,8 +32,8 @@
     <string name="export_title">Export to Google Sheets</string>
     <string name="export_selected_day">Displayed day</string>
     <string name="export_date_range">Date range</string>
-    <string name="export_start_date">Start date %1$s</string>
-    <string name="export_end_date">End date %1$s</string>
+    <string name="export_pick_range">Choose dates</string>
+    <string name="export_apply_range">Apply</string>
     <string name="export_steps_note">Step totals are added after the day ends. Every available weight measurement is included.</string>
     <string name="export_saved_destination">Use saved destination</string>
     <string name="export_pick_file">Choose a Google spreadsheet</string>

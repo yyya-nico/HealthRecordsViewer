@@ -1,21 +1,21 @@
 package co.yyyanico.healthrecordsviewer
 
-import android.app.DatePickerDialog
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.DateRangePicker
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -24,17 +24,22 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberDateRangePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.edit
 import androidx.health.connect.client.HealthConnectClient
 import androidx.lifecycle.lifecycleScope
@@ -45,9 +50,10 @@ import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
-import java.time.ZoneId
+import java.time.ZoneOffset
 
 class SheetsExportActivity : ComponentActivity() {
     private val preferences by lazy { getSharedPreferences("sheets_export", MODE_PRIVATE) }
@@ -259,6 +265,7 @@ class SheetsExportActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     private fun ExportScreen() {
+        var showRangePicker by rememberSaveable { mutableStateOf(false) }
         Scaffold(topBar = { TopAppBar(title = { Text(stringResource(R.string.export_title)) }) }) { padding ->
             Column(
                 Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
@@ -271,14 +278,10 @@ class SheetsExportActivity : ComponentActivity() {
                         enabled = !busy)
                 }
                 if (useRange) {
-                    DateButton(R.string.export_start_date, start) {
-                        start = it
-                        end = maxOf(start, end)
+                    OutlinedButton(onClick = { showRangePicker = true }, enabled = !busy) {
+                        Text(stringResource(R.string.export_pick_range))
                     }
-                    DateButton(R.string.export_end_date, end) {
-                        end = it
-                        start = minOf(start, end)
-                    }
+                    Text("$start – $end")
                 } else {
                     Text(selectedDate.toString())
                 }
@@ -303,19 +306,57 @@ class SheetsExportActivity : ComponentActivity() {
                 message?.let { Text(it) }
             }
         }
+        if (showRangePicker) {
+            ExportDateRangePicker(onDismiss = { showRangePicker = false })
+        }
         preview?.let { ReviewDialog(it) }
     }
 
+    @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun DateButton(@StringRes label: Int, date: LocalDate, onSelect: (LocalDate) -> Unit) {
-        OutlinedButton(enabled = !busy, onClick = {
-            val picker = DatePickerDialog(this, { _, year, month, day ->
-                onSelect(LocalDate.of(year, month + 1, day))
-            }, date.year, date.monthValue - 1, date.dayOfMonth)
-            picker.datePicker.maxDate = currentRecordDate().atStartOfDay(ZoneId.systemDefault())
-                .toInstant().toEpochMilli()
-            picker.show()
-        }) { Text(stringResource(label, date.toString())) }
+    private fun ExportDateRangePicker(onDismiss: () -> Unit) {
+        // Material 3 uses UTC midnight to represent a calendar date.
+        val latestDate = currentRecordDate()
+        val latestMillis = latestDate.atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli()
+        val selectableDates = remember(latestMillis) {
+            object : SelectableDates {
+                override fun isSelectableDate(utcTimeMillis: Long): Boolean = utcTimeMillis <= latestMillis
+                override fun isSelectableYear(year: Int): Boolean = year <= latestDate.year
+            }
+        }
+        val state = rememberDateRangePickerState(
+            initialSelectedStartDateMillis = start.atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli(),
+            initialSelectedEndDateMillis = end.atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli(),
+            selectableDates = selectableDates
+        )
+        val first = state.selectedStartDateMillis
+        val last = state.selectedEndDateMillis
+        Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                topBar = {
+                    TopAppBar(
+                        title = { Text(stringResource(R.string.export_date_range)) },
+                        navigationIcon = {
+                            TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) }
+                        },
+                        actions = {
+                            TextButton(
+                                enabled = first != null && last != null && last <= latestMillis,
+                                onClick = {
+                                    if (first == null || last == null) return@TextButton
+                                    start = Instant.ofEpochMilli(first).atOffset(ZoneOffset.UTC).toLocalDate()
+                                    end = Instant.ofEpochMilli(last).atOffset(ZoneOffset.UTC).toLocalDate()
+                                    onDismiss()
+                                }
+                            ) { Text(stringResource(R.string.export_apply_range)) }
+                        }
+                    )
+                }
+            ) { padding ->
+                DateRangePicker(state = state, modifier = Modifier.fillMaxSize().padding(padding), title = null)
+            }
+        }
     }
 
     @Composable

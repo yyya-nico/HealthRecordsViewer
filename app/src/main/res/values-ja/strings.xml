@@ -32,8 +32,8 @@
     <string name="export_title">Google スプレッドシートに出力</string>
     <string name="export_selected_day">表示中の1日</string>
     <string name="export_date_range">期間を指定</string>
-    <string name="export_start_date">開始日 %1$s</string>
-    <string name="export_end_date">終了日 %1$s</string>
+    <string name="export_pick_range">日付範囲を選ぶ</string>
+    <string name="export_apply_range">適用</string>
     <string name="export_steps_note">歩数は日付が変わってから出力できます。体重は取得できた測定をすべて出力します。</string>
     <string name="export_saved_destination">保存した出力先を使う</string>
     <string name="export_pick_file">Google スプレッドシートを選ぶ</string>
