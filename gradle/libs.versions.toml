@@ -5,6 +5,7 @@ kotlin = "2.2.10"
 junit = "4.13.2"
 
 [libraries]
+google-play-services-auth = { module = "com.google.android.gms:play-services-auth", version = "21.6.0" }
 androidx-connect-client = { module = "androidx.health.connect:connect-client", version.ref = "connectClient" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version = "1.13.1" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }

@@ -39,31 +39,22 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.PermissionController
-//import androidx.health.connect.client.changes.Change
-//import androidx.health.connect.client.changes.DeletionChange
-//import androidx.health.connect.client.changes.UpsertionChange
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.records.WeightRecord
-import androidx.health.connect.client.request.AggregateRequest
-//import androidx.health.connect.client.request.ChangesTokenRequest
-import androidx.health.connect.client.request.ReadRecordsRequest
-import androidx.health.connect.client.time.TimeRangeFilter
 import co.yyyanico.healthrecordsviewer.ui.theme.HealthRecordsViewerTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-//import kotlinx.coroutines.flow.Flow
-//import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
-//import java.io.IOException
 import java.time.LocalDateTime
 import java.time.LocalDate
-import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 class MainActivity : ComponentActivity() {
@@ -74,7 +65,6 @@ class MainActivity : ComponentActivity() {
             HealthPermission.getReadPermission(WeightRecord::class)
         )
     private var healthConnectClient: HealthConnectClient? = null
-//    private var changesToken: String? = null
     private val weights = mutableMapOf<String, Double>()
     private var steps = -1L
     private var selectedDate = currentRecordDate()
@@ -161,9 +151,6 @@ class MainActivity : ComponentActivity() {
         }
 
         healthConnectClient = HealthConnectClient.getOrCreate(context)
-//        CoroutineScope(Dispatchers.Main).launch {
-//            changesToken = getChangesToken()
-//        }
     }
 
     private fun startHealthConnectApp() {
@@ -249,6 +236,11 @@ class MainActivity : ComponentActivity() {
                             context = applicationContext,
                             onPreviousDay = { changeDateBy(-1) },
                             onNextDay = { changeDateBy(1) },
+                            onExport = {
+                                startActivity(Intent(this, SheetsExportActivity::class.java).apply {
+                                    putExtra(SheetsExportActivity.RECORD_DATE, selectedDate.toString())
+                                })
+                            },
                             modifier = Modifier.padding(innerPadding)
                         )
                     }
@@ -282,139 +274,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-//    private suspend fun getChangesToken(): String {
-//        return healthConnectClient!!.getChangesToken(
-//            ChangesTokenRequest(
-//                setOf(
-//                    StepsRecord::class,
-//                    WeightRecord::class
-//                )
-//            )
-//        )
-//    }
-
-//    private sealed class ChangesMessage {
-//        data class NoMoreChanges(val nextChangesToken: String) : ChangesMessage()
-//        data class ChangeList(val changes: List<Change>) : ChangesMessage()
-//    }
-
-//    private suspend fun getChanges(token: String): Flow<ChangesMessage> = flow {
-//        var nextChangesToken = token
-//        do {
-//            val response = healthConnectClient!!.getChanges(nextChangesToken)
-//            if (response.changesTokenExpired) {
-//                throw IOException("Changes token has expired")
-//            }
-//            emit(ChangesMessage.ChangeList(response.changes))
-//            nextChangesToken = response.nextChangesToken
-//        } while (response.hasMore)
-//        emit(ChangesMessage.NoMoreChanges(nextChangesToken))
-//    }
-
-//    private var isFirst = true
-//    private val changes = mutableListOf<Change>()
     private suspend fun getData(healthConnectClient: HealthConnectClient, date: LocalDate) {
-//        if (!isFirst) {
-//            changesToken?.let { token ->
-//                getChanges(token).collect { message ->
-//                    when (message) {
-//                        is ChangesMessage.ChangeList -> {
-//                            changes.addAll(message.changes)
-//                        }
-//                        is ChangesMessage.NoMoreChanges -> {
-//                            changesToken = message.nextChangesToken
-//                            Log.i(TAG, "Updating changes token: $changesToken")
-//                        }
-//                    }
-//                }
-//            }
-//        } else {
-//            isFirst = false
-//        }
-//        val upsertionChanges = changes.filterIsInstance<UpsertionChange>()
-//        val deletionChanges = changes.filterIsInstance<DeletionChange>()
-
-        val nextDayDate = date.plusDays(1)
-        val weightsStartDateTime = LocalDateTime.of(date.year, date.month, date.dayOfMonth, 4, 0)
-        val weightsEndDateTime = LocalDateTime.of(nextDayDate.year, nextDayDate.month, nextDayDate.dayOfMonth, 4, 0)
-
-        readWeightsByTimeRange(healthConnectClient, weightsStartDateTime, weightsEndDateTime/*, upsertionChanges, deletionChanges*/)
-
-        val stepsStartDateTime = LocalDateTime.of(date.year, date.month, date.dayOfMonth, 0, 0)
-        val stepsEndDateTime = LocalDateTime.of(nextDayDate.year, nextDayDate.month, nextDayDate.dayOfMonth, 0, 0)
-
-//        val formatter = DateTimeFormatter.ofPattern(getString(R.string.datetime_pattern))
-//        val formattedStartDateTime = stepsStartDateTime.format(formatter)
-//        val formattedEndDateTime = stepsEndDateTime.format(formatter)
-//        Log.i(TAG, """
-//            StartDateTime: $formattedStartDateTime
-//            EndDateTime: $formattedEndDateTime
-//            """.trimIndent())
-
-        aggregateSteps(healthConnectClient, stepsStartDateTime, stepsEndDateTime/*, upsertionChanges, deletionChanges*/)
-    }
-
-    private suspend fun readWeightsByTimeRange(
-        healthConnectClient: HealthConnectClient,
-        startTime: LocalDateTime,
-        endTime: LocalDateTime,
-//        upsertionChanges: List<UpsertionChange>,
-//        deletionChanges: List<DeletionChange>
-    ) {
-        val context = applicationContext
+        val reader = HealthRecordReader(healthConnectClient)
+        val formatter = DateTimeFormatter.ofPattern(getString(R.string.datetime_pattern))
         try {
-            val response =
-                healthConnectClient.readRecords(
-                    ReadRecordsRequest(
-                        WeightRecord::class,
-                        timeRangeFilter = TimeRangeFilter.between(startTime, endTime)
-                    )
-                )
-//            val records = response.records.filter { !deletionChanges.map{ it.recordId }.contains(it.metadata.id) }
-//                .plus(upsertionChanges.map { it.record }.filterIsInstance<WeightRecord>())
-//            Log.i(TAG, """
-//                Records: ${response.records.count()} - ${deletionChanges.count()} = ${response.records.filter { !deletionChanges.map{ it.recordId }.contains(it.metadata.id) }.count()}
-//                NewRecords: ${upsertionChanges.map { it.record }.filterIsInstance<WeightRecord>().count()}
-//                """.trimIndent())
-            for (weightRecord in response.records) {
-                // Process each step record
-                val ldt = LocalDateTime.ofInstant(weightRecord.time, ZoneId.systemDefault())
-                val formatter = DateTimeFormatter.ofPattern(getString(R.string.datetime_pattern))
-                val formattedDateTime = ldt.format(formatter)
-                weights[formattedDateTime] = weightRecord.weight.inKilograms
+            for (record in reader.readWeights(date, date)) {
+                weights[record.measuredAt.format(formatter)] = record.kilograms
             }
-        } catch (e: Exception) {
-            Toast.makeText(context, "${getString(R.string.cannot_get_info)} $e", Toast.LENGTH_LONG).show()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Toast.makeText(this, R.string.cannot_get_info, Toast.LENGTH_LONG).show()
+        }
+
+        try {
+            steps = reader.readSteps(date) ?: -1L
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Toast.makeText(this, R.string.cannot_get_info, Toast.LENGTH_LONG).show()
         }
     }
 
-    private suspend fun aggregateSteps(
-        healthConnectClient: HealthConnectClient,
-        startTime: LocalDateTime,
-        endTime: LocalDateTime,
-//        upsertionChanges: List<UpsertionChange>,
-//        deletionChanges: List<DeletionChange>
-    ) {
-        val context = applicationContext
-        try {
-            val response = healthConnectClient.aggregate(
-                AggregateRequest(
-                    metrics = setOf(StepsRecord.COUNT_TOTAL),
-                    timeRangeFilter = TimeRangeFilter.between(startTime, endTime)
-                )
-            )
-            // The result may be null if no data is available in the time range
-//            val records = upsertionChanges.map { it.record }.filterIsInstance<StepsRecord>().filter{ it.endTime < endTime.atZone(ZoneId.systemDefault()).toInstant()}
-//            steps = (response[StepsRecord.COUNT_TOTAL] ?: 0) + records.sumOf { it.count }
-            steps = response[StepsRecord.COUNT_TOTAL] ?: -1L
-//            Log.i(TAG, "Steps: ${(response[StepsRecord.COUNT_TOTAL] ?: 0)} + ${records.sumOf { it.count }} = $steps")
-//            if (steps == 0L) {
-//                steps = -1L
-//            }
-        } catch (e: Exception) {
-            Toast.makeText(context, "${getString(R.string.cannot_get_info)} $e", Toast.LENGTH_LONG).show()
-        }
-    }
 }
 
 @Composable
@@ -425,7 +306,8 @@ fun HealthRecordsViewer(
     context: Context?,
     onPreviousDay: () -> Unit,
     onNextDay: () -> Unit,
-    modifier: Modifier
+    modifier: Modifier,
+    onExport: (() -> Unit)? = null
 ) {
     val isToday = selectedDate == currentRecordDate()
     val datePattern = context?.getString(R.string.date_pattern) ?: "MMM d, yyyy"
@@ -467,6 +349,11 @@ fun HealthRecordsViewer(
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(context?.getString(R.string.next_day) ?: "Next")
+                }
+            }
+            if (onExport != null) {
+                Button(onClick = onExport, modifier = Modifier.padding(top = 8.dp)) {
+                    Text(stringResource(R.string.export_title))
                 }
             }
             Column(
@@ -578,8 +465,5 @@ fun HealthRecordsViewerPreview() {
         )
     }
 }
-
-private fun currentRecordDate(now: LocalDateTime = LocalDateTime.now()): LocalDate =
-    if (now.hour < 4) now.toLocalDate().minusDays(1) else now.toLocalDate()
 
 private const val PERMISSION_REQUEST_ATTEMPTED = "permission_request_attempted"
