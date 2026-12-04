@@ -24,6 +24,13 @@ class SheetsExportTest {
             rows.map { it.key }
         )
         assertEquals(List(5) { day } + day.plusDays(1), rows.map { it.date })
-        assertEquals(listOf("2026-12-01", "weight", "2026-12-01T22:40:00+09:00", "", 69.1, "weight:evening"), rows[2].cells())
+        assertEquals(listOf(day, "weight", "2026-12-01T22:40:00+09:00", "", 69.1, "weight:evening"), rows[2].cells())
+    }
+
+    @Test
+    fun sheetsDateSerialUsesDecember30EpochAndHasNoLeapDayIn1900() {
+        assertEquals(0L, LocalDate.of(1899, 12, 30).toSheetsDateSerial())
+        assertEquals(60L, LocalDate.of(1900, 2, 28).toSheetsDateSerial())
+        assertEquals(61L, LocalDate.of(1900, 3, 1).toSheetsDateSerial())
     }
 }

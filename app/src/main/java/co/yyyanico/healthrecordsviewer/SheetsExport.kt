@@ -1,5 +1,6 @@
 package co.yyyanico.healthrecordsviewer
 
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -11,7 +12,12 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
 import kotlin.random.Random
+
+private val sheetsDateEpoch = LocalDate.of(1899, 12, 30).toEpochDay()
+
+internal fun LocalDate.toSheetsDateSerial(): Long = toEpochDay() - sheetsDateEpoch
 
 internal data class ExportRow(
     val date: LocalDate,
@@ -20,7 +26,7 @@ internal data class ExportRow(
     val measurement: WeightMeasurement? = null
 ) {
     fun cells(): List<Any> = listOf(
-        date.toString(),
+        date,
         if (measurement == null) "steps" else "weight",
         measurement?.measuredAt?.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME).orEmpty(),
         steps ?: "",
@@ -45,7 +51,9 @@ internal class ExportTabException : IOException()
 
 internal class SheetsExport(private val token: String) {
     suspend fun readFile(fileId: String): ExportFile = withContext(Dispatchers.IO) {
-        val response = request(fileId, "?fields=properties(title),sheets(properties(sheetId,title,sheetType))")
+        val response = request(
+            fileId, "readFile", "?fields=properties(title),sheets(properties(sheetId,title,sheetType))"
+        )
         val tabs = response.optJSONArray("sheets") ?: JSONArray()
         ExportFile(
             fileId,
@@ -64,7 +72,7 @@ internal class SheetsExport(private val token: String) {
         }
 
     suspend fun validateTab(fileId: String, tab: ExportTab) {
-        withContext(Dispatchers.IO) { hasExportHeader(fileId, tab.id) }
+        withContext(Dispatchers.IO) { readTab(fileId, tab.id) }
     }
 
     suspend fun createTab(file: ExportFile, title: String): ExportTab = withContext(Dispatchers.IO) {
@@ -75,9 +83,9 @@ internal class SheetsExport(private val token: String) {
             .put("gridProperties", JSONObject().put("frozenRowCount", 1))
         val requests = JSONArray()
             .put(JSONObject().put("addSheet", JSONObject().put("properties", properties)))
-            .put(appendCells(id, JSONArray().put(rowData(header))))
+            .put(addTable(id, tableName(readSheetMetadata(file.id))))
         try {
-            request(file.id, ":batchUpdate", JSONObject().put("requests", requests))
+            request(file.id, "createTabWithTable", ":batchUpdate", JSONObject().put("requests", requests))
             ExportTab(id, title)
         } catch (e: IOException) {
             // The server may have created the tab before the response was interrupted.
@@ -101,49 +109,184 @@ internal class SheetsExport(private val token: String) {
             val pending = rows.filterNot { it.key in state.keys }
             if (pending.isEmpty()) return@withLock 0
 
+            val tableId = state.table?.getString("tableId") ?: createTable(fileId, target.id, state)
+            val requests = JSONArray()
+            state.table?.let { upgradeDateColumn(fileId, target.id, it, requests) }
             val cells = JSONArray()
-            if (!state.hasHeader) cells.put(rowData(header))
             pending.forEach { cells.put(rowData(it.cells())) }
-            val requests = JSONArray().put(appendCells(target.id, cells))
-            request(fileId, ":batchUpdate", JSONObject().put("requests", requests))
+            requests.put(JSONObject().put("appendCells", JSONObject()
+                .put("sheetId", target.id)
+                .put("tableId", tableId)
+                .put("rows", cells)
+                .put("fields", VALUE_AND_NUMBER_FORMAT)))
+            request(fileId, "appendCells", ":batchUpdate", JSONObject().put("requests", requests))
             pending.size
         }
     }
 
-    private fun appendCells(tabId: Int, rows: JSONArray): JSONObject =
-        JSONObject().put("appendCells", JSONObject()
+    private fun upgradeDateColumn(fileId: String, tabId: Int, table: JSONObject, requests: JSONArray) {
+        val dateColumn = table.objects("columnProperties").first { it.optInt("columnIndex") == 0 }
+        if (dateColumn.optString("columnType") == "DATE") return
+
+        dateColumn.put("columnType", "DATE")
+        dateColumn.remove("dataValidationRule")
+        requests.put(JSONObject().put("updateTable", JSONObject()
+            .put("table", table)
+            .put("fields", "columnProperties")))
+
+        val range = table.getJSONObject("range")
+        val firstDataRow = range.optInt("startRowIndex") + 1
+        val firstColumn = range.optInt("startColumnIndex")
+        val hasFooter = table.optJSONObject("rowsProperties")?.has("footerColorStyle") == true
+        val endDataRow = range.getInt("endRowIndex") - if (hasFooter) 1 else 0
+        if (endDataRow <= firstDataRow) return
+
+        val values = readValues(fileId, "readPreviousDates", JSONObject()
             .put("sheetId", tabId)
-            .put("rows", rows)
-            .put("fields", "userEnteredValue"))
+            .put("startRowIndex", firstDataRow)
+            .put("endRowIndex", endDataRow)
+            .put("startColumnIndex", firstColumn)
+            .put("endColumnIndex", firstColumn + 1))
+        val dates = List(values.length()) { legacyDate(values.optJSONArray(it)?.opt(0)) }
+        var index = 0
+        while (index < dates.size) {
+            if (dates[index] == null) {
+                index++
+                continue
+            }
+            val start = JSONObject().put("sheetId", tabId)
+                .put("rowIndex", firstDataRow + index)
+                .put("columnIndex", firstColumn)
+            val rows = JSONArray()
+            // Group consecutive legacy dates while leaving formulas and empty rows intact.
+            while (index < dates.size) {
+                val date = dates[index] ?: break
+                rows.put(rowData(listOf(date)))
+                index++
+            }
+            requests.put(JSONObject().put("updateCells", JSONObject()
+                .put("start", start)
+                .put("rows", rows)
+                .put("fields", VALUE_AND_NUMBER_FORMAT)))
+        }
+    }
+
+    private fun legacyDate(value: Any?): LocalDate? {
+        if (value !is String || value.length != 10) return null
+        return try {
+            LocalDate.parse(value)
+        } catch (_: DateTimeParseException) {
+            null
+        }
+    }
+
+    private fun createTable(fileId: String, tabId: Int, state: TabState): String {
+        val requests = JSONArray()
+        for ((dimension, size, required) in listOf(
+            Triple("ROWS", state.grid.getInt("rowCount"), INITIAL_TABLE_ROWS),
+            Triple("COLUMNS", state.grid.getInt("columnCount"), header.size)
+        )) {
+            if (size < required) {
+                requests.put(JSONObject().put("appendDimension", JSONObject()
+                    .put("sheetId", tabId)
+                    .put("dimension", dimension)
+                    .put("length", required - size)))
+            }
+        }
+        requests.put(addTable(tabId, tableName(state.metadata)))
+        val reply = request(fileId, "createTable", ":batchUpdate", JSONObject().put("requests", requests))
+        return reply.getJSONArray("replies").getJSONObject(requests.length() - 1)
+            .getJSONObject("addTable").getJSONObject("table").getString("tableId")
+    }
+
+    private fun addTable(tabId: Int, name: String): JSONObject {
+        val columns = JSONArray()
+        header.forEachIndexed { index, heading ->
+            val type = when (index) {
+                0 -> "DATE"
+                3, 4 -> "DOUBLE"
+                else -> "TEXT"
+            }
+            columns.put(JSONObject()
+                .put("columnIndex", index)
+                .put("columnName", heading)
+                .put("columnType", type))
+        }
+        val range = JSONObject()
+            .put("sheetId", tabId)
+            .put("startRowIndex", 0)
+            .put("endRowIndex", INITIAL_TABLE_ROWS)
+            .put("startColumnIndex", 0)
+            .put("endColumnIndex", header.size)
+        return JSONObject().put("addTable", JSONObject().put("table", JSONObject()
+            .put("name", name)
+            .put("range", range)
+            .put("columnProperties", columns)))
+    }
+
+    private fun readSheetMetadata(fileId: String): JSONObject = request(
+        fileId,
+        "readTableMetadata",
+        "?fields=namedRanges(name),sheets(properties(sheetId,gridProperties(rowCount,columnCount))," +
+            "tables(tableId,name,range,columnProperties,rowsProperties(footerColorStyle)))"
+    )
+
+    private fun tableName(metadata: JSONObject): String {
+        val names = metadata.objects("sheets").flatMap { it.objects("tables") } +
+            metadata.objects("namedRanges")
+        val used = names.map { it.getString("name").uppercase() }.toSet()
+        return generateSequence(1) { it + 1 }.map { suffix ->
+            if (suffix == 1) "Health_Records" else "Health_Records_$suffix"
+        }.first { it.uppercase() !in used }
+    }
 
     private fun readTab(fileId: String, tabId: Int): TabState {
-        if (!hasExportHeader(fileId, tabId)) return TabState(false, emptySet())
-
-        val ids = readValues(fileId, JSONObject().put("sheetId", tabId)
-            .put("startRowIndex", 1)
-            .put("startColumnIndex", header.lastIndex)
-            .put("endColumnIndex", header.size))
-        return TabState(true, (0 until ids.length()).mapNotNull { index ->
-            ids.optJSONArray(index)?.optString(0)?.takeIf { it.isNotEmpty() }
-        }.toSet())
-    }
-
-    private fun hasExportHeader(fileId: String, tabId: Int): Boolean {
-        val firstRow = readValues(fileId, JSONObject().put("sheetId", tabId).put("endRowIndex", 1))
-            .optJSONArray(0)
-        if (firstRow == null) {
-            // A blank first row can still belong to a sheet with data below it.
-            if (readValues(fileId, JSONObject().put("sheetId", tabId)).length() != 0) {
+        val metadata = readSheetMetadata(fileId)
+        val sheet = metadata.objects("sheets").firstOrNull {
+            it.getJSONObject("properties").getInt("sheetId") == tabId
+        } ?: run {
+            Log.w(LOG_TAG, "findDestinationTab: tab missing from spreadsheet metadata")
+            throw SheetsApiException(404)
+        }
+        val grid = sheet.getJSONObject("properties").optJSONObject("gridProperties")
+            ?: throw ExportTabException()
+        val tables = sheet.objects("tables")
+        if (tables.isEmpty()) {
+            if (readValues(fileId, "checkBlankTab", JSONObject().put("sheetId", tabId)).length() != 0) {
                 throw ExportTabException()
             }
-            return false
+            return TabState(null, emptySet(), grid, metadata)
         }
-        if (header.indices.any { firstRow.optString(it) != header[it] }) throw ExportTabException()
-        return true
+
+        val table = tables.singleOrNull { candidate ->
+            val columns = candidate.objects("columnProperties").associate {
+                it.optInt("columnIndex") to it.getString("columnName")
+            }
+            columns.size == header.size && header.indices.all { columns[it] == header[it] }
+        } ?: throw ExportTabException()
+        val range = table.getJSONObject("range")
+        val firstDataRow = range.optInt("startRowIndex") + 1
+        val endRow = range.getInt("endRowIndex")
+        val keyColumn = range.optInt("startColumnIndex") + header.lastIndex
+        val values = if (endRow > firstDataRow) readValues(fileId, "readRecordKeys", JSONObject()
+            .put("sheetId", tabId)
+            .put("startRowIndex", firstDataRow)
+            .put("endRowIndex", endRow)
+            .put("startColumnIndex", keyColumn)
+            .put("endColumnIndex", keyColumn + 1)) else JSONArray()
+        val keys = (0 until values.length()).mapNotNull { index ->
+            values.optJSONArray(index)?.optString(0)?.takeIf { it.isNotEmpty() }
+        }.toSet()
+        return TabState(table, keys, grid, metadata)
     }
 
-    private fun readValues(fileId: String, range: JSONObject): JSONArray {
-        val response = request(fileId, "/values:batchGetByDataFilter", JSONObject()
+    private fun JSONObject.objects(field: String): List<JSONObject> {
+        val entries = optJSONArray(field) ?: return emptyList()
+        return List(entries.length()) { entries.getJSONObject(it) }
+    }
+
+    private fun readValues(fileId: String, operation: String, range: JSONObject): JSONArray {
+        val response = request(fileId, operation, "/values:batchGetByDataFilter", JSONObject()
             .put("valueRenderOption", "FORMULA")
             .put("dataFilters", JSONArray().put(JSONObject().put("gridRange", range))))
         return response.optJSONArray("valueRanges")?.optJSONObject(0)
@@ -154,16 +297,21 @@ internal class SheetsExport(private val token: String) {
         val values = JSONArray()
         for (cell in cells) {
             val data = JSONObject()
-            if (cell != "") {
-                val field = if (cell is Number) "numberValue" else "stringValue"
-                data.put("userEnteredValue", JSONObject().put(field, cell))
+            when {
+                cell is LocalDate -> {
+                    data.put("userEnteredValue", JSONObject().put("numberValue", cell.toSheetsDateSerial()))
+                    data.put("userEnteredFormat", JSONObject().put("numberFormat", JSONObject()
+                        .put("type", "DATE").put("pattern", "yyyy-mm-dd")))
+                }
+                cell is Number -> data.put("userEnteredValue", JSONObject().put("numberValue", cell))
+                cell != "" -> data.put("userEnteredValue", JSONObject().put("stringValue", cell))
             }
             values.put(data)
         }
         return JSONObject().put("values", values)
     }
 
-    private fun request(fileId: String, path: String, body: JSONObject? = null): JSONObject {
+    private fun request(fileId: String, operation: String, path: String, body: JSONObject? = null): JSONObject {
         require(fileId.matches(Regex("[a-zA-Z0-9_-]+")))
         val connection = URL("https://sheets.googleapis.com/v4/spreadsheets/$fileId$path")
             .openConnection() as HttpURLConnection
@@ -179,17 +327,39 @@ internal class SheetsExport(private val token: String) {
                 connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             }
             val code = connection.responseCode
-            if (code !in 200..299) throw SheetsApiException(code)
+            if (code !in 200..299) {
+                val apiError = runCatching {
+                    connection.errorStream?.bufferedReader(Charsets.UTF_8)?.use {
+                        JSONObject(it.readText()).optJSONObject("error")
+                    }
+                }.getOrNull()
+                val status = apiError?.optString("status")?.takeIf { API_STATUS.matches(it) }
+                val reason = apiError?.optJSONArray("errors")?.optJSONObject(0)
+                    ?.optString("reason")?.takeIf { API_REASON.matches(it) }
+                // The server's free-form message can contain request values. Inspect it in the debugger.
+                Log.w(LOG_TAG, "$operation failed: HTTP $code, status=$status, reason=$reason")
+                throw SheetsApiException(code)
+            }
             return connection.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
         } finally {
             connection.disconnect()
         }
     }
 
-    private data class TabState(val hasHeader: Boolean, val keys: Set<String>)
+    private data class TabState(
+        val table: JSONObject?,
+        val keys: Set<String>,
+        val grid: JSONObject,
+        val metadata: JSONObject
+    )
 
     companion object {
         const val DEFAULT_TAB = "Health Connect"
+        private const val LOG_TAG = "SheetsExport"
+        private const val INITIAL_TABLE_ROWS = 2
+        private const val VALUE_AND_NUMBER_FORMAT = "userEnteredValue,userEnteredFormat.numberFormat"
+        private val API_STATUS = Regex("[A-Z_]{1,40}")
+        private val API_REASON = Regex("[A-Za-z_]{1,40}")
         private val header = listOf("Date", "Type", "Measured at", "Steps", "Weight (kg)", "Record key")
         private val appendMutex = Mutex()
     }

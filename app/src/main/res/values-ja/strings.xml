@@ -58,14 +58,15 @@
     <string name="export_consent">対象の健康データを Google スプレッドシートへ送信します。このファイルの閲覧権限を持つ人は出力された記録を確認できます。</string>
     <string name="export_send">送信して追記</string>
     <plurals name="export_success">
-        <item quantity="other">Google スプレッドシートに %1$d 行追記しました。</item>
+        <item quantity="other">Google スプレッドシートのテーブルに %1$d 行追記しました。</item>
     </plurals>
     <string name="export_invalid_dates">終了日には開始日から現在の記録日までの日付を選んでください。</string>
     <string name="export_auth_cancelled">Google のアクセス許可がキャンセルされました。</string>
     <string name="export_auth_failed">Google に接続できませんでした。スプレッドシートを選び直してください。</string>
     <string name="export_access_denied">スプレッドシートにアクセスできませんでした。Google アカウントと編集権限を確認し、選び直してください。</string>
     <string name="export_destination_changed">出力先のタブにアクセスできませんでした。スプレッドシートとタブを選び直してください。</string>
+    <string name="export_invalid_request">Google スプレッドシートが出力リクエストを受け付けませんでした。</string>
     <string name="export_request_failed">Google スプレッドシートとの通信を完了できませんでした。再試行する前に出力内容をもう一度確認してください。</string>
     <string name="export_health_read_failed">指定期間の記録を Health Connect から取得できませんでした。権限を確認するか、より最近の期間を選んでください。</string>
-    <string name="export_incompatible_tab">空のタブ、または出力用のヘッダーがあるタブを選んでください。</string>
+    <string name="export_incompatible_tab">空のタブ、または出力用テーブルがあるタブを選んでください。</string>
 </resources>

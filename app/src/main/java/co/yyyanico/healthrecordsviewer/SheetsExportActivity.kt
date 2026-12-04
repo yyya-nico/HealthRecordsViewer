@@ -299,7 +299,8 @@ class SheetsExportActivity : ComponentActivity() {
                         R.string.export_auth_failed
                     }
                     403 -> R.string.export_access_denied
-                    400, 404 -> R.string.export_destination_changed
+                    400 -> R.string.export_invalid_request
+                    404 -> R.string.export_destination_changed
                     else -> R.string.export_request_failed
                 }
                 message = getString(error)

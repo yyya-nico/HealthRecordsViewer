@@ -58,15 +58,16 @@
     <string name="export_consent">Your selected health records will be sent to Google Sheets. Anyone with access to this spreadsheet can see the exported records.</string>
     <string name="export_send">Send and append</string>
     <plurals name="export_success">
-        <item quantity="one">Added %1$d row to Google Sheets.</item>
-        <item quantity="other">Added %1$d rows to Google Sheets.</item>
+        <item quantity="one">Added %1$d row to the Google Sheets table.</item>
+        <item quantity="other">Added %1$d rows to the Google Sheets table.</item>
     </plurals>
     <string name="export_invalid_dates">Choose an end date between the start date and the current record date.</string>
     <string name="export_auth_cancelled">Google authorization was cancelled.</string>
     <string name="export_auth_failed">Could not connect to Google. Choose the spreadsheet again.</string>
     <string name="export_access_denied">Could not access this spreadsheet. Check your Google account and editing access, then choose it again.</string>
     <string name="export_destination_changed">Could not access the export tab. Choose the spreadsheet and tab again.</string>
+    <string name="export_invalid_request">Google Sheets rejected the export request.</string>
     <string name="export_request_failed">Could not complete the Google Sheets request. Review the export again before retrying.</string>
     <string name="export_health_read_failed">Could not read Health Connect records for that period. Check permissions or choose a more recent period.</string>
-    <string name="export_incompatible_tab">Choose a blank tab or a tab with the export headers.</string>
+    <string name="export_incompatible_tab">Choose a blank tab or a tab with the export table.</string>
 </resources>
