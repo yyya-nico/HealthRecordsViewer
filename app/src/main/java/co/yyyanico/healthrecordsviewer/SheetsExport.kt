@@ -63,6 +63,10 @@ internal class SheetsExport(private val token: String) {
             rows.filterNot { it.key in state.keys }
         }
 
+    suspend fun validateTab(fileId: String, tab: ExportTab) {
+        withContext(Dispatchers.IO) { hasExportHeader(fileId, tab.id) }
+    }
+
     suspend fun createTab(file: ExportFile, title: String): ExportTab = withContext(Dispatchers.IO) {
         val id = Random.nextInt(1, Int.MAX_VALUE)
         val properties = JSONObject()
@@ -113,16 +117,7 @@ internal class SheetsExport(private val token: String) {
             .put("fields", "userEnteredValue"))
 
     private fun readTab(fileId: String, tabId: Int): TabState {
-        val firstRow = readValues(fileId, JSONObject().put("sheetId", tabId).put("endRowIndex", 1))
-            .optJSONArray(0)
-        if (firstRow == null) {
-            // A blank first row can still belong to a sheet with data below it.
-            if (readValues(fileId, JSONObject().put("sheetId", tabId)).length() != 0) {
-                throw ExportTabException()
-            }
-            return TabState(false, emptySet())
-        }
-        if (header.indices.any { firstRow.optString(it) != header[it] }) throw ExportTabException()
+        if (!hasExportHeader(fileId, tabId)) return TabState(false, emptySet())
 
         val ids = readValues(fileId, JSONObject().put("sheetId", tabId)
             .put("startRowIndex", 1)
@@ -131,6 +126,20 @@ internal class SheetsExport(private val token: String) {
         return TabState(true, (0 until ids.length()).mapNotNull { index ->
             ids.optJSONArray(index)?.optString(0)?.takeIf { it.isNotEmpty() }
         }.toSet())
+    }
+
+    private fun hasExportHeader(fileId: String, tabId: Int): Boolean {
+        val firstRow = readValues(fileId, JSONObject().put("sheetId", tabId).put("endRowIndex", 1))
+            .optJSONArray(0)
+        if (firstRow == null) {
+            // A blank first row can still belong to a sheet with data below it.
+            if (readValues(fileId, JSONObject().put("sheetId", tabId)).length() != 0) {
+                throw ExportTabException()
+            }
+            return false
+        }
+        if (header.indices.any { firstRow.optString(it) != header[it] }) throw ExportTabException()
+        return true
     }
 
     private fun readValues(fileId: String, range: JSONObject): JSONArray {

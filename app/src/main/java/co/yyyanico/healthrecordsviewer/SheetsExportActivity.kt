@@ -1,6 +1,7 @@
 package co.yyyanico.healthrecordsviewer
 
 import android.os.Bundle
+import androidx.activity.compose.BackHandler
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -59,9 +60,12 @@ class SheetsExportActivity : ComponentActivity() {
     private val preferences by lazy { getSharedPreferences("sheets_export", MODE_PRIVATE) }
     private val authorization by lazy { Identity.getAuthorizationClient(this) }
     private var selectFile = false
+    private var awaitingAuthorization = false
     private var busy by mutableStateOf(false)
-    private var file by mutableStateOf<ExportFile?>(null)
-    private var tab by mutableStateOf<ExportTab?>(null)
+    private var showSettings by mutableStateOf(false)
+    private var savedDestination by mutableStateOf<SavedDestination?>(null)
+    private var settingsFile by mutableStateOf<ExportFile?>(null)
+    private var settingsTab by mutableStateOf<ExportTab?>(null)
     private var api: SheetsExport? = null
     private var preview by mutableStateOf<ExportPreview?>(null)
     private var message by mutableStateOf<String?>(null)
@@ -76,6 +80,7 @@ class SheetsExportActivity : ComponentActivity() {
     private val authorizationLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
+        awaitingAuthorization = false
         if (result.resultCode != RESULT_OK) {
             busy = false
             message = getString(R.string.export_auth_cancelled)
@@ -90,14 +95,33 @@ class SheetsExportActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         selectFile = savedInstanceState?.getBoolean("select_file") ?: false
+        awaitingAuthorization = savedInstanceState?.getBoolean("awaiting_authorization") ?: false
+        busy = awaitingAuthorization
+        showSettings = savedInstanceState?.getBoolean("show_settings") ?: false
+        val fileId = preferences.getString("file_id", null)
+        val tabId = preferences.getInt("tab_id", -1)
+        if (!fileId.isNullOrBlank() && tabId >= 0) {
+            savedDestination = SavedDestination(
+                fileId, tabId,
+                preferences.getString("file_title", null),
+                preferences.getString("tab_title", null)
+            )
+        }
         useRange = savedInstanceState?.getBoolean("use_range") ?: false
         start = savedInstanceState?.getString("start")?.let(LocalDate::parse) ?: selectedDate
         end = savedInstanceState?.getString("end")?.let(LocalDate::parse) ?: selectedDate
-        setContent { HealthRecordsViewerTheme { ExportScreen() } }
+        setContent {
+            HealthRecordsViewerTheme {
+                BackHandler(enabled = showSettings) { if (!busy) closeSettings() }
+                if (showSettings) DestinationSettingsScreen() else ExportScreen()
+            }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("select_file", selectFile)
+        outState.putBoolean("awaiting_authorization", awaitingAuthorization)
+        outState.putBoolean("show_settings", showSettings)
         outState.putBoolean("use_range", useRange)
         outState.putString("start", start.toString())
         outState.putString("end", end.toString())
@@ -128,8 +152,10 @@ class SheetsExportActivity : ComponentActivity() {
                     runExportTask { acceptAuthorization(result) }
                 } else {
                     try {
+                        awaitingAuthorization = true
                         authorizationLauncher.launch(IntentSenderRequest.Builder(pending.intentSender).build())
                     } catch (_: Exception) {
+                        awaitingAuthorization = false
                         busy = false
                         message = getString(R.string.export_auth_failed)
                     }
@@ -143,10 +169,11 @@ class SheetsExportActivity : ComponentActivity() {
     }
 
     private suspend fun acceptAuthorization(result: AuthorizationResult) {
+        val saved = savedDestination
         val id = if (selectFile) {
             result.tokenResponseParams?.getString("picked_file_ids")?.split(',')?.singleOrNull()
         } else {
-            preferences.getString("file_id", null)
+            saved?.fileId
         }
         val token = result.accessToken
         if (id.isNullOrBlank() || token.isNullOrBlank()) {
@@ -154,18 +181,19 @@ class SheetsExportActivity : ComponentActivity() {
             return
         }
         val sheets = SheetsExport(token)
-        selectDestination(sheets.readFile(id))
+        val destination = sheets.readFile(id)
+        val target = if (saved != null && id == saved.fileId) {
+            destination.tabs.firstOrNull { it.isGrid && it.id == saved.tabId }
+        } else null
         api = sheets
-    }
-
-    private fun selectDestination(destination: ExportFile) {
-        val savedTab = if (destination.id == preferences.getString("file_id", null)) {
-            preferences.getInt("tab_id", -1)
+        if (showSettings) {
+            settingsFile = destination
+            settingsTab = target
+        } else if (target == null) {
+            message = getString(R.string.export_destination_changed)
         } else {
-            -1
+            prepare(sheets, destination, target)
         }
-        file = destination
-        tab = destination.tabs.firstOrNull { it.isGrid && it.id == savedTab }
     }
 
     private fun createTab(destination: ExportFile, title: String) {
@@ -175,28 +203,48 @@ class SheetsExportActivity : ComponentActivity() {
                 sheets.createTab(destination, title)
             } catch (e: SheetsApiException) {
                 if (e.status != 400) throw e
-                file = sheets.readFile(destination.id)
+                val refreshed = sheets.readFile(destination.id)
+                settingsFile = refreshed
+                settingsTab = refreshed.tabs.firstOrNull { it.isGrid && it.id == settingsTab?.id }
                 message = getString(R.string.export_create_tab_failed)
                 return@runExportTask
             }
-            file = destination.copy(tabs = destination.tabs + created)
-            tab = created
-            saveDestination(destination.id, created.id)
+            settingsFile = destination.copy(tabs = destination.tabs + created)
+            settingsTab = created
             message = getString(R.string.export_tab_created, created.title)
         }
     }
 
-    private fun saveDestination(fileId: String, tabId: Int) {
+    private fun saveDestination(file: ExportFile, tab: ExportTab) {
         preferences.edit {
-            putString("file_id", fileId)
-            putInt("tab_id", tabId)
+            putString("file_id", file.id)
+            putInt("tab_id", tab.id)
+            putString("file_title", file.title)
+            putString("tab_title", tab.title)
+        }
+        savedDestination = SavedDestination(file.id, tab.id, file.title, tab.title)
+    }
+
+    private fun confirmDestination() {
+        val destination = settingsFile ?: return
+        val target = settingsTab ?: return
+        val sheets = api ?: return
+        runExportTask {
+            sheets.validateTab(destination.id, target)
+            saveDestination(destination, target)
+            closeSettings()
         }
     }
 
-    private fun prepare() {
-        val destination = file ?: return
-        val sheets = api ?: return
-        val target = tab ?: return
+    private fun closeSettings() {
+        settingsFile = null
+        settingsTab = null
+        api = null
+        message = null
+        showSettings = false
+    }
+
+    private suspend fun prepare(sheets: SheetsExport, destination: ExportFile, target: ExportTab) {
         val first = if (useRange) start else selectedDate
         val last = if (useRange) end else selectedDate
         val now = LocalDateTime.now()
@@ -204,22 +252,23 @@ class SheetsExportActivity : ComponentActivity() {
             message = getString(R.string.export_invalid_dates)
             return
         }
-        runExportTask {
-            val lastCompleteStepsDay = now.toLocalDate().minusDays(1)
-            val rows = try {
-                val reader = HealthRecordReader(HealthConnectClient.getOrCreate(this))
-                val steps = reader.readDailySteps(first, minOf(last, lastCompleteStepsDay))
-                val weights = reader.readWeights(first, last)
-                exportRows(steps, weights)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                message = getString(R.string.export_health_read_failed)
-                return@runExportTask
-            }
-            val pending = sheets.pendingRows(destination.id, target, rows)
-            preview = ExportPreview(destination, target, first, last, pending, rows.size - pending.size)
+        val lastCompleteStepsDay = now.toLocalDate().minusDays(1)
+        val rows = try {
+            val reader = HealthRecordReader(HealthConnectClient.getOrCreate(this))
+            val steps = reader.readDailySteps(first, minOf(last, lastCompleteStepsDay))
+            val weights = reader.readWeights(first, last)
+            exportRows(steps, weights)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            message = getString(R.string.export_health_read_failed)
+            return
         }
+        val pending = sheets.pendingRows(destination.id, target, rows)
+        if (savedDestination?.let { it.fileTitle != destination.title || it.tabTitle != target.title } == true) {
+            saveDestination(destination, target)
+        }
+        preview = ExportPreview(destination, target, first, last, pending, rows.size - pending.size)
     }
 
     private fun send(export: ExportPreview) {
@@ -227,7 +276,6 @@ class SheetsExportActivity : ComponentActivity() {
         preview = null
         runExportTask {
             val added = sheets.append(export.file.id, export.tab, export.rows)
-            saveDestination(export.file.id, export.tab.id)
             message = resources.getQuantityString(R.plurals.export_success, added, added)
         }
     }
@@ -245,7 +293,8 @@ class SheetsExportActivity : ComponentActivity() {
             } catch (e: SheetsApiException) {
                 val error = when (e.status) {
                     401 -> {
-                        file = null
+                        settingsFile = null
+                        settingsTab = null
                         api = null
                         R.string.export_auth_failed
                     }
@@ -287,21 +336,22 @@ class SheetsExportActivity : ComponentActivity() {
                 }
                 Text(stringResource(R.string.export_steps_note))
 
-                val destination = file
-                if (destination == null && preferences.contains("file_id")) {
-                    OutlinedButton(onClick = { connect(false) }, enabled = !busy) {
-                        Text(stringResource(R.string.export_saved_destination))
+                val saved = savedDestination
+                if (saved == null) {
+                    Text(stringResource(R.string.export_destination_unset))
+                    Button(onClick = ::openSettings, enabled = !busy) {
+                        Text(stringResource(R.string.export_set_destination))
                     }
-                }
-                OutlinedButton(onClick = { connect(true) }, enabled = !busy) {
-                    Text(stringResource(R.string.export_pick_file))
-                }
-                if (destination != null) {
-                    Text(destination.title, style = MaterialTheme.typography.titleMedium)
-                    TabOptions(destination)
-                }
-                Button(onClick = ::prepare, enabled = !busy && destination != null && tab != null) {
-                    Text(stringResource(if (busy) R.string.please_wait else R.string.export_review))
+                } else {
+                    Text(saved.fileTitle ?: stringResource(R.string.export_saved_destination),
+                        style = MaterialTheme.typography.titleMedium)
+                    saved.tabTitle?.let { Text(stringResource(R.string.export_selected_tab, it)) }
+                    Button(onClick = { connect(false) }, enabled = !busy) {
+                        Text(stringResource(if (busy) R.string.please_wait else R.string.export_review))
+                    }
+                    TextButton(onClick = ::openSettings, enabled = !busy) {
+                        Text(stringResource(R.string.export_change_destination))
+                    }
                 }
                 message?.let { Text(it) }
             }
@@ -310,6 +360,51 @@ class SheetsExportActivity : ComponentActivity() {
             ExportDateRangePicker(onDismiss = { showRangePicker = false })
         }
         preview?.let { ReviewDialog(it) }
+    }
+
+    private fun openSettings() {
+        message = null
+        api = null
+        showSettings = true
+    }
+
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Composable
+    private fun DestinationSettingsScreen() {
+        Scaffold(topBar = {
+            TopAppBar(
+                title = { Text(stringResource(R.string.export_destination_settings)) },
+                navigationIcon = {
+                    TextButton(onClick = ::closeSettings, enabled = !busy) {
+                        Text(stringResource(R.string.close))
+                    }
+                }
+            )
+        }) { padding ->
+            Column(
+                Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                val destination = settingsFile
+                if (destination == null && savedDestination != null) {
+                    OutlinedButton(onClick = { connect(false) }, enabled = !busy) {
+                        Text(stringResource(R.string.export_open_saved_file))
+                    }
+                }
+                OutlinedButton(onClick = { connect(true) }, enabled = !busy) {
+                    Text(stringResource(R.string.export_pick_file))
+                }
+                if (destination != null) {
+                    Text(destination.title, style = MaterialTheme.typography.titleMedium)
+                    TabOptions(destination)
+                    Button(onClick = ::confirmDestination, enabled = !busy && settingsTab != null) {
+                        Text(stringResource(R.string.export_save_destination))
+                    }
+                }
+                if (busy) Text(stringResource(R.string.please_wait))
+                message?.let { Text(it) }
+            }
+        }
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
@@ -364,7 +459,7 @@ class SheetsExportActivity : ComponentActivity() {
         var expanded by remember(destination.id) { mutableStateOf(false) }
         var createDialog by remember(destination.id) { mutableStateOf(false) }
         val existingTabs = destination.tabs.filter { it.isGrid }
-        tab?.let { Text(stringResource(R.string.export_selected_tab, it.title)) }
+        settingsTab?.let { Text(stringResource(R.string.export_selected_tab, it.title)) }
         Column {
             OutlinedButton(
                 onClick = { expanded = true },
@@ -375,7 +470,7 @@ class SheetsExportActivity : ComponentActivity() {
             DropdownMenu(expanded, { expanded = false }) {
                 existingTabs.forEach { candidate ->
                     DropdownMenuItem(text = { Text(candidate.title) }, onClick = {
-                        tab = candidate
+                        settingsTab = candidate
                         expanded = false
                         message = null
                     })
@@ -459,6 +554,13 @@ class SheetsExportActivity : ComponentActivity() {
             }
         )
     }
+
+    private data class SavedDestination(
+        val fileId: String,
+        val tabId: Int,
+        val fileTitle: String?,
+        val tabTitle: String?
+    )
 
     private data class ExportPreview(
         val file: ExportFile,

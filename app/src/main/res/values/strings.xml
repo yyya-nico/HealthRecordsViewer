@@ -35,7 +35,13 @@
     <string name="export_pick_range">Choose dates</string>
     <string name="export_apply_range">Apply</string>
     <string name="export_steps_note">Step totals are added after the day ends. Every available weight measurement is included.</string>
-    <string name="export_saved_destination">Use saved destination</string>
+    <string name="export_saved_destination">Saved destination</string>
+    <string name="export_destination_unset">Set a destination to export your records.</string>
+    <string name="export_set_destination">Set destination</string>
+    <string name="export_change_destination">Change destination</string>
+    <string name="export_destination_settings">Export destination</string>
+    <string name="export_open_saved_file">Open saved spreadsheet</string>
+    <string name="export_save_destination">Save this destination</string>
     <string name="export_pick_file">Choose a Google spreadsheet</string>
     <string name="export_pick_tab">Choose an existing tab</string>
     <string name="export_selected_tab">Destination tab (%1$s)</string>
